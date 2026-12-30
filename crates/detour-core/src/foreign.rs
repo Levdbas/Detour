@@ -1,15 +1,17 @@
 //! Hosts saved in other SSH clients: PuTTY and KiTTY sessions, MobaXterm bookmarks,
-//! SecureCRT sessions, a CSV list (Termius, Royal TS, Remote Desktop Manager) and an
-//! OpenSSH config file. Each is read into the same `ForeignHost`, and the store brings the
+//! SecureCRT sessions, Tabby profiles, a CSV list (Termius, Royal TS, Remote Desktop Manager)
+//! and an OpenSSH config file. Each is read into the same `ForeignHost`, and the store brings the
 //! chosen ones in (see `Store::foreign_import`).
 //!
 //! Only what these clients keep in the open comes along. MobaXterm and SecureCRT encrypt
-//! saved passwords with their own keys, so hosts from them come without passwords.
+//! saved passwords with their own keys, and Tabby keeps them in the system's keychain or its
+//! encrypted vault, so hosts from them come without those passwords.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::model::TunnelKind;
 use crate::{Error, Result};
@@ -21,6 +23,8 @@ pub enum Client {
     Kitty,
     Mobaxterm,
     Securecrt,
+    /// Tabby's config.yaml (Terminus before it was renamed).
+    Tabby,
     /// A CSV list with a header row: Termius, Royal TS, Remote Desktop Manager export it.
     Csv,
     /// An OpenSSH config file anywhere (Termius exports one).
@@ -34,6 +38,7 @@ impl Client {
             Client::Kitty => "KiTTY",
             Client::Mobaxterm => "MobaXterm",
             Client::Securecrt => "SecureCRT",
+            Client::Tabby => "Tabby",
             Client::Csv => "CSV",
             Client::SshConfig => "SSH config",
         }
@@ -86,11 +91,14 @@ pub struct ForeignHost {
     pub jump: Option<Hop>,
     pub proxy: Option<ForeignProxy>,
     pub tunnels: Vec<ForeignTunnel>,
+    /// What of its way there doesn't come along: `proxyCommand`, or `jumpHost` when the host it
+    /// goes through isn't in the list.
+    pub unsupported: Option<&'static str>,
 }
 
 impl ForeignHost {
     fn new(key: String, label: String, address: String, port: u16, user: String, group: String) -> Self {
-        ForeignHost { key, label, address, port, user, group, key_file: None, password: None, has_password: false, jump: None, proxy: None, tunnels: vec![] }
+        ForeignHost { key, label, address, port, user, group, key_file: None, password: None, has_password: false, jump: None, proxy: None, tunnels: vec![], unsupported: None }
     }
 }
 
@@ -233,6 +241,14 @@ pub fn default_source(client: Client) -> Option<PathBuf> {
             v.push(h.join(".vandyke/SecureCRT/Config/Sessions"));
             v
         }
+        Client::Tabby => {
+            let mut v = vec![];
+            if let Some(d) = directories::BaseDirs::new() {
+                v.push(d.config_dir().join("tabby").join("config.yaml"));
+                v.push(d.config_dir().join("terminus").join("config.yaml"));
+            }
+            v
+        }
         Client::Csv | Client::SshConfig => vec![],
     };
     candidates.into_iter().find(|p| p.exists())
@@ -250,6 +266,10 @@ pub fn read(client: Client, path: Option<&Path>) -> Result<Found> {
             let p = path.map(Path::to_path_buf).or_else(|| default_source(client)).ok_or_else(|| not_found("SecureCRT Sessions"))?;
             let hosts = if p.is_dir() { read_securecrt_dir(&p) } else { parse_securecrt_xml(&read_text(&p)?) };
             Ok(Found { source: p.display().to_string(), hosts })
+        }
+        Client::Tabby => {
+            let p = path.map(Path::to_path_buf).or_else(|| default_source(client)).ok_or_else(|| not_found("Tabby config.yaml"))?;
+            Ok(Found { source: p.display().to_string(), hosts: parse_tabby(&read_text(&p)?)? })
         }
         Client::Csv => {
             let p = path.ok_or_else(|| not_found("CSV"))?;
@@ -601,6 +621,207 @@ pub fn parse_securecrt_xml(text: &str) -> Vec<ForeignHost> {
     out
 }
 
+/* ---------- Tabby ---------- */
+
+/// A YAML text's first document. Scalars stay text, but for an empty one or `null`: the readers
+/// know which are numbers.
+fn parse_yaml(text: &str) -> Result<Value> {
+    use saphyr_parser::{Event, Parser, ScalarStyle};
+    // Collections nested deeper than any config goes.
+    const DEPTH: usize = 64;
+    // What anchors and aliases may copy, in all: a few lines of them can stand for terabytes.
+    const COPIED: usize = 16 << 20;
+    enum Open {
+        List(Vec<Value>),
+        // The key whose value comes next.
+        Map(Map<String, Value>, Option<String>),
+    }
+    fn size(v: &Value) -> usize {
+        32 + match v {
+            Value::String(s) => s.len(),
+            Value::Array(a) => a.iter().map(size).sum(),
+            Value::Object(m) => m.iter().map(|(k, v)| k.len() + size(v)).sum(),
+            _ => 0,
+        }
+    }
+    let mut stack: Vec<(Open, usize)> = vec![];
+    let mut anchors: HashMap<usize, (Value, usize)> = HashMap::new();
+    let mut copied = 0usize;
+    for event in Parser::new_from_str(text) {
+        let (event, _) = event.map_err(|_| Error::InvalidYaml)?;
+        let (value, anchor) = match event {
+            Event::Scalar(s, style, anchor, _) => {
+                let null = style == ScalarStyle::Plain && matches!(&*s, "" | "~" | "null" | "Null" | "NULL");
+                (if null { Value::Null } else { Value::String(s.into_owned()) }, anchor)
+            }
+            Event::SequenceStart(..) | Event::MappingStart(..) if stack.len() >= DEPTH => return Err(Error::InvalidYaml),
+            Event::SequenceStart(anchor, _) => {
+                stack.push((Open::List(vec![]), anchor));
+                continue;
+            }
+            Event::MappingStart(anchor, _) => {
+                stack.push((Open::Map(Map::new(), None), anchor));
+                continue;
+            }
+            Event::SequenceEnd | Event::MappingEnd => match stack.pop() {
+                Some((Open::List(l), anchor)) => (Value::Array(l), anchor),
+                Some((Open::Map(m, _), anchor)) => (Value::Object(m), anchor),
+                None => return Err(Error::InvalidYaml),
+            },
+            Event::Alias(id) => {
+                let (value, size) = anchors.get(&id).ok_or(Error::InvalidYaml)?;
+                copied += size;
+                if copied > COPIED {
+                    return Err(Error::InvalidYaml);
+                }
+                (value.clone(), 0)
+            }
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentStart(_) | Event::DocumentEnd => continue,
+        };
+        // 0 is no anchor.
+        if anchor > 0 {
+            let size = size(&value);
+            copied += size;
+            if copied > COPIED {
+                return Err(Error::InvalidYaml);
+            }
+            anchors.insert(anchor, (value.clone(), size));
+        }
+        match stack.last_mut() {
+            None => return Ok(value),
+            Some((Open::List(l), _)) => l.push(value),
+            Some((Open::Map(m, key), _)) => match key.take() {
+                Some(k) => {
+                    m.insert(k, value);
+                }
+                // A key that isn't text is nothing a config is read by.
+                None => *key = Some(value.as_str().unwrap_or_default().to_string()),
+            },
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// Tabby's config.yaml: its SSH profiles, their groups as folders. What a profile leaves out
+/// comes from its group's defaults, then from those of all SSH profiles, then from Tabby's own.
+pub fn parse_tabby(text: &str) -> Result<Vec<ForeignHost>> {
+    let config = parse_yaml(text)?;
+    let str_of = |v: &Value| v.as_str().map(|s| s.trim().to_string()).unwrap_or_default();
+    // The whole config is in Tabby's vault, locked with its passphrase.
+    if str_of(&config["encrypted"]) == "true" {
+        return Err(Error::TabbyEncrypted);
+    }
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let groups = list(&config["groups"]);
+    let group_of = |id: &str| groups.iter().find(|g| str_of(&g["id"]) == id);
+    let group_path = |id: String| {
+        let mut names = vec![];
+        let mut next = id;
+        // Groups may be nested, in a file from elsewhere even in themselves: Tabby goes as deep.
+        for _ in 0..=30 {
+            if next.is_empty() {
+                break;
+            }
+            let Some(g) = group_of(&next) else {
+                // Before groups had ids, a profile named its group.
+                names.push(next);
+                break;
+            };
+            names.push(str_of(&g["name"]));
+            next = str_of(&g["parentGroupId"]);
+        }
+        names.retain(|n| !n.is_empty());
+        names.reverse();
+        names.join(" / ")
+    };
+
+    // (what others name it by, its name, its group, its options)
+    let mut profiles: Vec<(String, String, String, Value)> = vec![];
+    for p in list(&config["profiles"]).iter().filter(|p| str_of(&p["type"]) == "ssh") {
+        profiles.push((str_of(&p["id"]), str_of(&p["name"]), str_of(&p["group"]), p["options"].clone()));
+    }
+    // Before profiles, SSH connections had a list of their own and named each other.
+    for c in list(&config["ssh"]["connections"]) {
+        profiles.push((str_of(&c["name"]), str_of(&c["name"]), str_of(&c["group"]), c));
+    }
+
+    let mut out: Vec<ForeignHost> = vec![];
+    let mut jumps: Vec<(usize, String)> = vec![];
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for (i, (id, name, group, options)) in profiles.into_iter().enumerate() {
+        let group_defaults = group_of(&group).map(|g| &g["defaults"]["ssh"]["options"]);
+        // A value set to nothing is set: it hides the defaults, as in Tabby.
+        let get = |k: &str| [Some(&options), group_defaults, Some(&config["profileDefaults"]["ssh"]["options"])].into_iter().flatten().find_map(|o| o.get(k)).unwrap_or(&Value::Null);
+        let text = |k: &str| str_of(get(k));
+        let port = |k: &str, default: u16| text(k).parse().ok().filter(|&p: &u16| p > 0).unwrap_or(default);
+        let address = text("host");
+        if address.is_empty() {
+            continue;
+        }
+        let user = Some(text("user")).filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into());
+        let label = if name.is_empty() { format!("{user}@{address}") } else { name };
+        let mut h = ForeignHost::new(format!("{i}"), label, address, port("port", 22), user, group_path(group));
+
+        // How it logs in; nothing set means whatever works.
+        let auth = text("auth");
+        if auth.is_empty() || auth == "publicKey" {
+            let mut keys = list(get("privateKeys")).iter().map(&str_of).collect::<Vec<_>>();
+            keys.push(text("privateKey"));
+            // A key in Tabby's vault (vault://) stays as it is written: a file that isn't there.
+            h.key_file = keys
+                .into_iter()
+                .find(|k| !k.is_empty() && !k.ends_with(".pub"))
+                .map(|k| k.strip_prefix("file://").unwrap_or(&k).replacen("%h", &h.address, 1).replacen("%r", &h.user, 1));
+        }
+        if auth.is_empty() || auth == "password" {
+            h.password = get("password").as_str().filter(|p| !p.is_empty()).map(str::to_string);
+            h.has_password = h.password.is_some();
+        }
+
+        // Tabby takes the first of these that is set.
+        let (jump, socks, http) = (text("jumpHost"), text("socksProxyHost"), text("httpProxyHost"));
+        if !text("proxyCommand").is_empty() {
+            h.unsupported = Some("proxyCommand");
+        } else if !jump.is_empty() {
+            jumps.push((out.len(), jump));
+        } else if !socks.is_empty() {
+            h.proxy = Some(ForeignProxy::Socks5 { address: socks, port: port("socksProxyPort", 1080), user: String::new() });
+        } else if !http.is_empty() {
+            h.proxy = Some(ForeignProxy::Http { address: http, port: port("httpProxyPort", 8080), user: String::new() });
+        }
+
+        for f in list(get("forwardedPorts")) {
+            let Some(bind_port) = str_of(&f["port"]).parse().ok().filter(|&p: &u16| p > 0) else { continue };
+            let kind = match str_of(&f["type"]).as_str() {
+                "Local" => TunnelKind::Local,
+                "Remote" => TunnelKind::Remote,
+                "Dynamic" => TunnelKind::Dynamic,
+                _ => continue,
+            };
+            let target = if kind == TunnelKind::Dynamic {
+                None
+            } else {
+                let to = str_of(&f["targetAddress"]);
+                let Some(port) = str_of(&f["targetPort"]).parse().ok().filter(|&p: &u16| p > 0 && !to.is_empty()) else { continue };
+                Some(if to.contains(':') && !to.starts_with('[') { format!("[{to}]:{port}") } else { format!("{to}:{port}") })
+            };
+            h.tunnels.push(ForeignTunnel { kind, bind_port, target });
+        }
+        if !id.is_empty() {
+            by_id.entry(id).or_insert(out.len());
+        }
+        out.push(h);
+    }
+    for (i, jump) in jumps {
+        match by_id.get(&jump).filter(|&&j| j != i).map(|&j| &out[j]) {
+            Some(j) => out[i].jump = Some(Hop { key: Some(j.key.clone()), address: j.address.clone(), port: j.port, user: j.user.clone() }),
+            // Tabby also goes through hosts it finds in ~/.ssh/config, which its own config doesn't hold.
+            None => out[i].unsupported = Some("jumpHost"),
+        }
+    }
+    Ok(out)
+}
+
 /* ---------- CSV ---------- */
 
 /// Rows of a CSV text: quoted fields, `,` or `;` (whichever the header uses more).
@@ -801,6 +1022,129 @@ mod tests {
         assert!(read(Client::Csv, Some(Path::new("/dev/zero"))).is_err());
         #[cfg(windows)]
         assert!(read(Client::Csv, Some(Path::new(r"\\.\NUL"))).is_err());
+    }
+
+    #[test]
+    fn reads_tabby_profiles_with_groups_and_defaults() {
+        let yaml = r#"
+version: 8
+profileDefaults:
+  ssh:
+    options:
+      user: ops
+      port: 2222
+groups:
+  - id: g-work
+    name: Work
+  - id: g-prod
+    name: Prod
+    parentGroupId: g-work
+    defaults:
+      ssh:
+        options:
+          user: deploy
+profiles:
+  - type: local
+    name: zsh
+    id: local:custom:zsh
+  - type: ssh
+    name: bastion
+    id: ssh:custom:bastion
+    options:
+      host: bastion.lan
+      port: 22
+      user: jump
+  - name: db
+    type: ssh
+    group: g-prod
+    id: ssh:custom:db
+    options:
+      host: db.lan
+      jumpHost: ssh:custom:bastion
+      privateKeys:
+        - file:///keys/%h.pub
+        - file:///keys/%h_%r
+      forwardedPorts:
+        - type: Local
+          host: 127.0.0.1
+          port: 5433
+          targetAddress: localhost
+          targetPort: 5432
+          description: ''
+        - {type: Remote, host: 0.0.0.0, port: 9000, targetAddress: '::1', targetPort: 80}
+        - {type: Dynamic, host: 127.0.0.1, port: 1080, targetAddress: '', targetPort: 0}
+  - type: ssh
+    name: '10'
+    options:
+      host: 10.0.0.10
+      user: null
+      auth: password
+      password: '007'
+      privateKeys: ['file:///keys/unused']
+      socksProxyHost: proxy.lan
+      socksProxyPort: null
+  - type: ssh
+    options: {host: http.lan, httpProxyHost: web.lan, httpProxyPort: 3128, auth: agent, password: old}
+  - type: ssh
+    name: template
+    options: {host: ''}
+"#;
+        let hosts = parse_tabby(yaml).unwrap();
+        let seen: Vec<_> = hosts.iter().map(|h| (h.group.as_str(), h.label.as_str(), h.address.as_str(), h.port, h.user.as_str())).collect();
+        assert_eq!(seen, [("", "bastion", "bastion.lan", 22, "jump"), ("Work / Prod", "db", "db.lan", 2222, "deploy"), ("", "10", "10.0.0.10", 2222, "root"), ("", "ops@http.lan", "http.lan", 2222, "ops")]);
+        let db = &hosts[1];
+        assert_eq!(db.key_file.as_deref(), Some("/keys/db.lan_deploy"));
+        assert_eq!(db.jump.as_ref().unwrap().key.as_deref(), Some(hosts[0].key.as_str()));
+        let forwards: Vec<_> = db.tunnels.iter().map(|t| (t.kind, t.bind_port, t.target.as_deref())).collect();
+        assert_eq!(forwards, [(TunnelKind::Local, 5433, Some("localhost:5432")), (TunnelKind::Remote, 9000, Some("[::1]:80")), (TunnelKind::Dynamic, 1080, None)]);
+        assert_eq!((hosts[2].password.as_deref(), hosts[2].key_file.as_deref()), (Some("007"), None), "it logs in with the password only");
+        assert!(matches!(&hosts[2].proxy, Some(ForeignProxy::Socks5 { address, port: 1080, .. }) if address == "proxy.lan"));
+        assert!(matches!(&hosts[3].proxy, Some(ForeignProxy::Http { address, port: 3128, .. }) if address == "web.lan"));
+        assert!(!hosts[3].has_password);
+        assert!(hosts.iter().all(|h| h.unsupported.is_none()));
+    }
+
+    #[test]
+    fn reads_tabby_connections_from_before_profiles() {
+        let yaml = "ssh:\n  connections:\n    - name: gw\n      host: gw.lan\n      user: ops\n      privateKey: /keys/gw\n    - name: box\n      group: Home\n      host: box.lan\n      jumpHost: gw\n";
+        let hosts = parse_tabby(yaml).unwrap();
+        assert_eq!((hosts[0].key_file.as_deref(), hosts[1].group.as_str(), hosts[1].user.as_str()), (Some("/keys/gw"), "Home", "root"));
+        assert_eq!(hosts[1].jump.as_ref().unwrap().address, "gw.lan");
+    }
+
+    #[test]
+    fn what_of_a_tabby_route_doesnt_come_is_named() {
+        let yaml = "profiles:\n- {type: ssh, name: a, id: a, options: {host: a.lan, proxyCommand: 'nc %h %p', jumpHost: b}}\n- {type: ssh, name: b, id: b, options: {host: b.lan, jumpHost: 'openssh-config:12ab'}}\n- {type: ssh, name: c, id: c, options: {host: c.lan, jumpHost: c}}\n";
+        let hosts = parse_tabby(yaml).unwrap();
+        assert_eq!(hosts.iter().map(|h| h.unsupported).collect::<Vec<_>>(), [Some("proxyCommand"), Some("jumpHost"), Some("jumpHost")]);
+        assert!(hosts.iter().all(|h| h.jump.is_none()));
+    }
+
+    #[test]
+    fn a_tabby_config_that_cant_be_read_says_why() {
+        assert!(matches!(parse_tabby("encrypted: true\nvault:\n  version: 1\n  contents: AAAA\n"), Err(Error::TabbyEncrypted)));
+        assert!(matches!(parse_tabby("profiles: [\n"), Err(Error::InvalidYaml)));
+        assert!(parse_tabby("").unwrap().is_empty());
+        assert!(parse_tabby("just text").unwrap().is_empty());
+        // Groups inside each other, and values of other kinds than Tabby writes.
+        let odd = "groups:\n- {id: a, name: A, parentGroupId: b}\n- {id: b, name: B, parentGroupId: a}\nprofiles:\n- {type: ssh, group: a, options: {host: h, port: [1], privateKeys: x, forwardedPorts: {a: b}}}\n- text\n- {type: ssh, options: 5}\n? [a, b]\n: c\n";
+        assert_eq!(parse_tabby(odd).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn yaml_that_unfolds_without_end_is_refused() {
+        let mut bomb = String::from("a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..12 {
+            bomb += &format!("a{i}: &a{i} [{}]\n", vec![format!("*a{}", i - 1); 10].join(", "));
+        }
+        let deep = "[".repeat(100_000);
+        let started = std::time::Instant::now();
+        assert!(matches!(parse_tabby(&bomb), Err(Error::InvalidYaml)));
+        assert!(matches!(parse_tabby(&deep), Err(Error::InvalidYaml)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        // What js-yaml writes for an object used twice is read.
+        let twice = "profiles:\n- &p {type: ssh, name: a, options: {host: a.lan}}\n- *p\n";
+        assert_eq!(parse_tabby(twice).unwrap().len(), 2);
     }
 
     #[test]

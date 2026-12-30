@@ -72,6 +72,8 @@ const es: typeof en = {
     wrongFilePassword: "Contraseña incorrecta para este archivo",
     notADetourFile: "No es un archivo de Detour",
     noAddressColumn: "El archivo no tiene una columna con direcciones de hosts",
+    invalidYaml: "El archivo no es YAML válido",
+    tabbyEncrypted: "La configuración de Tabby está cifrada: desactiva primero el cifrado en los ajustes de Vault de Tabby",
     newerFile: "El archivo es de una versión más reciente de Detour: actualiza Detour primero",
     keyInUse: "Esta clave inicia sesión en un repositorio: primero elige otra en los ajustes de sincronización o del equipo",
     repoKeyMissing: "La clave del repositorio ya no existe: elige otra en los ajustes de sincronización",

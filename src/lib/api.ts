@@ -46,7 +46,7 @@ export type CoreError =
   | { kind: "forbidden" | "notATeamVault" | "folderNotEmpty" | "rootChanged" | "alreadyMember" }
   | { kind: "notASyncVault" | "invalidCode" | "codeExpired" | "syncHasTeams" | "syncExists" | "syncHasRecords" | "syncDamaged" }
   | { kind: "syncDeletes"; count: number }
-  | { kind: "wrongFilePassword" | "notADetourFile" | "noAddressColumn" | "newerFile" | "keyInUse" | "repoKeyMissing" }
+  | { kind: "wrongFilePassword" | "notADetourFile" | "noAddressColumn" | "invalidYaml" | "tabbyEncrypted" | "newerFile" | "keyInUse" | "repoKeyMissing" }
   | { kind: "git"; message: string }
   | { kind: "drive"; provider: string; message: string }
   | { kind: "driveSignIn"; provider: string; account?: string }
@@ -103,6 +103,8 @@ export function errorText(e: unknown): string {
     case "wrongFilePassword": return t.wrongFilePassword;
     case "notADetourFile": return t.notADetourFile;
     case "noAddressColumn": return t.noAddressColumn;
+    case "invalidYaml": return t.invalidYaml;
+    case "tabbyEncrypted": return t.tabbyEncrypted;
     case "newerFile": return t.newerFile;
     case "keyInUse": return t.keyInUse;
     case "repoKeyMissing": return t.repoKeyMissing;
@@ -462,7 +464,7 @@ export interface FileHost {
 }
 
 /** Another SSH client Detour reads hosts from (detour_core::foreign::Client). */
-export type ForeignClient = "putty" | "kitty" | "mobaxterm" | "securecrt" | "csv" | "sshConfig";
+export type ForeignClient = "putty" | "kitty" | "mobaxterm" | "securecrt" | "tabby" | "csv" | "sshConfig";
 
 /** A host as another client keeps it, against the personal vault. */
 export interface ForeignHost {
@@ -478,6 +480,8 @@ export interface ForeignHost {
   tunnels: { kind: "local" | "remote" | "dynamic"; bindPort: number; target: string | null }[];
   exists: boolean;
   keyMissing: boolean;
+  /** What of its way there doesn't come along. */
+  unsupported: "proxyCommand" | "jumpHost" | null;
   /** A field a host of the vault can't hold (its own or a host's it goes through): it isn't imported. */
   invalid?: string;
 }

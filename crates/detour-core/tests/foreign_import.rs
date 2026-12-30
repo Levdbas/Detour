@@ -176,3 +176,60 @@ fn a_list_goes_into_a_team_with_its_passwords() {
     assert!(s.view().unwrap().hosts.is_empty());
     assert!(s.foreign_preview_in(&team, ForeignFiles::read(Client::Csv, Some(&file), &[]).unwrap()).unwrap().hosts.iter().all(|h| h.exists));
 }
+
+#[test]
+fn tabby_profiles_come_with_their_key_route_and_forwards() {
+    let dir = temp_dir("tabby");
+    let key = dir.join("web.ppk");
+    std::fs::write(&key, PPK).unwrap();
+    let file = dir.join("config.yaml");
+    let yaml = format!(
+        "version: 8
+groups:
+  - id: g1
+    name: Work
+profiles:
+  - type: ssh
+    name: gw
+    id: ssh:custom:gw:1
+    options:
+      host: gw.lan
+      user: ops
+      privateKeys:
+        - 'file://{}'
+  - type: ssh
+    name: db
+    group: g1
+    id: ssh:custom:db:2
+    options:
+      host: db.lan
+      user: pg
+      jumpHost: ssh:custom:gw:1
+      password: s3cret
+      forwardedPorts:
+        - type: Local
+          host: 127.0.0.1
+          port: 5433
+          targetAddress: localhost
+          targetPort: 5432
+",
+        key.display()
+    );
+    std::fs::write(&file, yaml).unwrap();
+    let mut s = Store::open(temp_dir("store"));
+    s.create("m").unwrap();
+    let p = s.foreign_preview(Client::Tabby, Some(&file)).unwrap();
+    assert!(p.hosts.iter().all(|h| !h.exists && !h.key_missing && h.invalid.is_none()));
+    let db = p.hosts.iter().find(|h| h.host.label == "db").unwrap().host.key.clone();
+    // The host it goes through comes along.
+    let r = s.foreign_import(Client::Tabby, Some(&file), &[db]).unwrap();
+    assert_eq!((r.hosts, r.keys, r.tunnels), (2, 1, 1));
+    let v = s.view().unwrap();
+    let host = |label: &str| v.hosts.iter().find(|h| h.label == label).unwrap();
+    let (gw, db) = (host("gw"), host("db"));
+    assert_eq!((gw.group.as_str(), db.group.as_str()), ("Tabby", "Work"));
+    assert!(matches!(gw.auth, Auth::Key { .. }) && matches!(db.auth, Auth::Password) && db.has_password);
+    assert_eq!(db.proxy, Some(Proxy::Jump { host_id: gw.id.clone() }));
+    assert_eq!((v.tunnels[0].bind_port, v.tunnels[0].target.as_deref()), (5433, Some("localhost:5432")));
+    assert!(s.foreign_preview(Client::Tabby, Some(&file)).unwrap().hosts.iter().all(|h| h.exists));
+}

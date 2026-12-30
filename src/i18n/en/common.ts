@@ -73,6 +73,8 @@ const en = {
     wrongFilePassword: "Wrong password for this file",
     notADetourFile: "This is not a Detour file",
     noAddressColumn: "The file has no column with host addresses",
+    invalidYaml: "The file isn't valid YAML",
+    tabbyEncrypted: "Tabby's config is encrypted: turn off its encryption in Tabby's Vault settings first",
     newerFile: "This file is from a newer Detour: update Detour first",
     keyInUse: "This key logs in to a repository: pick another one in sync or team settings first",
     repoKeyMissing: "The repository's key is gone: pick another key in sync settings",

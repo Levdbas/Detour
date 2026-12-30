@@ -141,6 +141,12 @@ pub enum Error {
     /// A list to import from has no column with host addresses.
     #[error("no column with host addresses")]
     NoAddressColumn,
+    /// A list to import from should be YAML and isn't.
+    #[error("not a YAML file")]
+    InvalidYaml,
+    /// Tabby keeps its whole config in its vault, locked with a passphrase.
+    #[error("the Tabby config is encrypted")]
+    TabbyEncrypted,
     /// The key this device logs in to a repository with (sync or a team's): not to be deleted.
     #[error("this key logs in to a repository")]
     KeyInUse,

@@ -135,7 +135,7 @@ enum Hosts {
         known_hosts: bool,
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
-        #[arg(long, value_name = "CLIENT", conflicts_with = "known_hosts", value_parser = ["putty", "kitty", "mobaxterm", "securecrt", "termius", "csv", "ssh-config"])]
+        #[arg(long, value_name = "CLIENT", conflicts_with = "known_hosts", value_parser = ["putty", "kitty", "mobaxterm", "securecrt", "tabby", "termius", "csv", "ssh-config"])]
         from: Option<String>,
     },
     Export {

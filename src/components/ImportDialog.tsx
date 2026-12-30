@@ -31,8 +31,8 @@ const DEMO_FILE: { hosts: FileHost[]; counts: FileCounts } = {
   counts: { hosts: 3, passwords: 1, keys: 2, proxies: 0, knownHosts: 3, groups: 2 },
 };
 
-type Source = "ssh" | "putty" | "kitty" | "mobaxterm" | "securecrt" | "termius" | "csv" | "detour";
-const SOURCES: Source[] = ["ssh", "putty", "kitty", "mobaxterm", "securecrt", "termius", "csv", "detour"];
+type Source = "ssh" | "putty" | "kitty" | "mobaxterm" | "securecrt" | "tabby" | "termius" | "csv" | "detour";
+const SOURCES: Source[] = ["ssh", "putty", "kitty", "mobaxterm", "securecrt", "tabby", "termius", "csv", "detour"];
 type Foreign = Exclude<Source, "ssh" | "detour">;
 
 /** Hosts into a vault (the personal one or a team's): from ~/.ssh, another SSH client, a list, or a Detour file. */
@@ -312,10 +312,10 @@ function FileImport({ vaultId, path, onClose }: { vaultId: string; path: string;
 
 /** What a plain browser shows for another client. */
 const DEMO_FOREIGN: ForeignHost[] = [
-  { key: "web", label: "web-prod", address: "203.0.113.21", port: 22, user: "deploy", group: "Production", keyFile: "C:\\keys\\web.ppk", hasPassword: false, jump: null, tunnels: [{ kind: "local", bindPort: 8080, target: "localhost:80" }], exists: false, keyMissing: false },
-  { key: "db", label: "db-prod", address: "10.20.0.5", port: 22, user: "postgres", group: "Production", keyFile: null, hasPassword: false, jump: { key: null, address: "203.0.113.21", port: 22, user: "deploy" }, tunnels: [], exists: false, keyMissing: false },
-  { key: "nas", label: "nas", address: "192.168.1.20", port: 2222, user: "admin", group: "", keyFile: "C:\\keys\\old.ppk", hasPassword: true, jump: null, tunnels: [], exists: false, keyMissing: true },
-  { key: "api", label: "api-1", address: "10.0.1.11", port: 22, user: "deploy", group: "", keyFile: null, hasPassword: false, jump: null, tunnels: [], exists: true, keyMissing: false },
+  { key: "web", label: "web-prod", address: "203.0.113.21", port: 22, user: "deploy", group: "Production", keyFile: "C:\\keys\\web.ppk", hasPassword: false, jump: null, tunnels: [{ kind: "local", bindPort: 8080, target: "localhost:80" }], exists: false, keyMissing: false, unsupported: null },
+  { key: "db", label: "db-prod", address: "10.20.0.5", port: 22, user: "postgres", group: "Production", keyFile: null, hasPassword: false, jump: { key: null, address: "203.0.113.21", port: 22, user: "deploy" }, tunnels: [], exists: false, keyMissing: false, unsupported: null },
+  { key: "nas", label: "nas", address: "192.168.1.20", port: 2222, user: "admin", group: "", keyFile: "C:\\keys\\old.ppk", hasPassword: true, jump: null, tunnels: [], exists: false, keyMissing: true, unsupported: null },
+  { key: "api", label: "api-1", address: "10.0.1.11", port: 22, user: "deploy", group: "", keyFile: null, hasPassword: false, jump: null, tunnels: [], exists: true, keyMissing: false, unsupported: null },
 ];
 
 /** Where each client keeps its hosts, and what can be pointed at instead. */
@@ -324,6 +324,7 @@ const FOREIGN: Record<Foreign, { client: ForeignClient | null; name: string; fin
   kitty: { client: "kitty", name: "KiTTY", finds: true, folder: true, ext: ["reg"] },
   mobaxterm: { client: "mobaxterm", name: "MobaXterm", finds: true, folder: false, ext: ["ini", "mxtsessions"] },
   securecrt: { client: "securecrt", name: "SecureCRT", finds: true, folder: true, ext: ["xml"] },
+  tabby: { client: "tabby", name: "Tabby", finds: true, folder: false, ext: ["yaml", "yml"] },
   // Termius gives a CSV or an SSH config: which one, the file's name says.
   termius: { client: null, name: "Termius", finds: false, folder: false, ext: ["csv", "txt", "conf", "config"] },
   csv: { client: "csv", name: "CSV", finds: false, folder: false, ext: ["csv", "txt"] },
@@ -452,7 +453,7 @@ function ForeignImport({ vaultId, source, picker, onClose }: { vaultId: string; 
           <div className="import-list">
             {hosts.map((h) => {
               const out = h.exists || !!h.invalid;
-              const note = h.exists ? ti.exists : h.invalid ? errorText({ kind: "invalidField", field: h.invalid }) : h.keyMissing ? ti.keyMissing : null;
+              const note = h.exists ? ti.exists : h.invalid ? errorText({ kind: "invalidField", field: h.invalid }) : h.unsupported === "proxyCommand" ? ti.proxyCommand : h.unsupported ? ti.jumpMissing : h.keyMissing ? ti.keyMissing : null;
               return (
                 <label key={h.key} className={`checkbox import-row ${out ? "done" : ""}`}>
                   <input type="checkbox" checked={chosen.has(h.key) && !out} disabled={out} onChange={(e) => toggle(h.key, e.target.checked)} />

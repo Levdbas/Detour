@@ -72,6 +72,8 @@ const zh: typeof en = {
     wrongFilePassword: "此文件的密码错误",
     notADetourFile: "这不是 Detour 文件",
     noAddressColumn: "文件中没有主机地址列",
+    invalidYaml: "该文件不是有效的 YAML",
+    tabbyEncrypted: "Tabby 的配置已加密：请先在 Tabby 的 Vault 设置中关闭加密",
     newerFile: "此文件来自更新版本的 Detour：请先更新 Detour",
     keyInUse: "此密钥用于登录仓库：请先在同步或团队设置中选择其他密钥",
     repoKeyMissing: "仓库的密钥已不存在：请在同步设置中选择其他密钥",
